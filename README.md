@@ -93,6 +93,56 @@ Validation checks:
 - tables and templates JSON structure
 - scenario path resolution
 - generation type exists in the resolved setting
+- template-to-template and template-to-table references exist
+- statically named table groups exist
+
+### Inspect a setting
+
+The catalog is the structured inspection API used by both the CLI and browser. It
+includes every template and table, dependency edges, required external inputs,
+public and internal outputs, group and row counts, configured roots, unused
+definitions, forward references, and broken references.
+
+```bash
+deem list --all --settingDir ./example
+deem list --json --settingDir ./example
+deem catalog --settingDir ./example
+deem catalog room --settingDir ./example
+```
+
+Generate a reproducible sample and summarize every leaf-value distribution:
+
+```bash
+deem sample room --seed audit-1 --count 1000 --settingDir ./example
+deem sample room --seed audit-1 --count 100 --json --settingDir ./example
+```
+
+`sampleProject()` returns both the generated records and structured distributions.
+For an individual decision path, use `deem gen room --seed audit-1 --trace`; trace
+events and the pretty trace are also exposed by the browser API.
+
+Start the local inspector with:
+
+```bash
+deem browse --settingDir ./example --port 3210
+```
+
+The browser reads `/api/catalog`, `/api/generate`, and `/api/sample`, backed by
+the exported `catalogProject()`, `runGeneration()`, and `sampleProject()` APIs.
+The Explorer performs an initial seeded generation, accepts JSON or text values
+for inferred template inputs, and can rerun with the same or a new seed. Static
+findings and deterministic isolated template runs live at `/warnings`.
+
+Run those same project-wide checks without the browser using:
+
+```bash
+deem lint --settingDir ./example
+deem lint --settingDir ./example --json
+```
+
+`validate` checks whether the selected generation root and its reachable
+dependencies are runnable. `lint` reports project-wide unused/broken references
+and attempts one seeded generation of every template in isolation.
 
 ## Tables
 
