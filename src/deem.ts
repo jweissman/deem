@@ -4,6 +4,8 @@ import * as ohm from 'ohm-js';
 import source from './deem.ohm' with { type: "text" };
 import StandardLibrary, { type DeemFunc, type DeemValue } from './stdlib';
 import { ExpressionCompiler, type Evaluator } from './compiler';
+import { MissingReferenceError } from './errors';
+import { prettyActions } from './pretty';
 
 type EvalContext = {
   [key: string]: DeemValue
@@ -12,6 +14,8 @@ type EvalArgs = { context?: EvalContext };
 type EvalSemantics = { eval: (context: EvalContext) => DeemValue };
 type EvalNode = ohm.Node & EvalSemantics;
 type CompiledExpression = { tree: Expression; evaluate: Evaluator };
+const literalPart = Symbol('Deem literal part');
+type LiteralPart = { [literalPart]: true; spread: boolean; key?: string; value: DeemValue };
 
 type DeemOptions = {
   seed?: string | number;
@@ -99,6 +103,16 @@ export default class Deem {
       const ctx = (this.args as EvalArgs).context || {};
       return (exp as EvalNode).eval(ctx);
     },
+    NullishExp_coalesce(left, _, right) {
+      const ctx = (this.args as EvalArgs).context || {};
+      try {
+        const value = (left as EvalNode).eval(ctx);
+        return value === null || value === undefined ? (right as EvalNode).eval(ctx) : value;
+      } catch (error) {
+        if (error instanceof MissingReferenceError) { return (right as EvalNode).eval(ctx); }
+        throw error;
+      }
+    },
     LogExp_and(left, _, right) {
       const ctx = (this.args as EvalArgs).context || {};
       return (left as EvalNode).eval(ctx) && (right as EvalNode).eval(ctx);
@@ -111,7 +125,7 @@ export default class Deem {
       const ctx = (this.args as EvalArgs).context || {};
       return !(exp as EvalNode).eval(ctx);
     },
-    TernaryExp(cond, _q, trueExp, _c, falseExp) {
+    TernaryExp_ternary(cond, _q, trueExp, _c, falseExp) {
       const ctx = (this.args as EvalArgs).context || {};
       const condition = (cond as EvalNode).eval(ctx);
       if (condition) {
@@ -156,6 +170,18 @@ export default class Deem {
       const rhs = (right as EvalNode).eval(ctx) as number;
       return lhs >= rhs;
     },
+    CompExp_in(left, _, right) {
+      const ctx = (this.args as EvalArgs).context || {};
+      const value = (left as EvalNode).eval(ctx);
+      const collection = (right as EvalNode).eval(ctx);
+      return ExpressionCompiler.includes(collection, value);
+    },
+    CompExp_notIn(left, _not, _in, right) {
+      const ctx = (this.args as EvalArgs).context || {};
+      const value = (left as EvalNode).eval(ctx);
+      const collection = (right as EvalNode).eval(ctx);
+      return !ExpressionCompiler.includes(collection, value);
+    },
     AddExp_plus(left, _, right) {
       const ctx = (this.args as EvalArgs).context || {};
       const lhs = (left as EvalNode).eval(ctx) as number;
@@ -198,6 +224,77 @@ export default class Deem {
       const val = (exp as EvalNode).eval(ctx) as number;
       return -val;
     },
+    PriExp_property(base, _dot, key) {
+      const ctx = (this.args as EvalArgs).context || {};
+      return ExpressionCompiler.readProperty((base as EvalNode).eval(ctx), key.sourceString, false);
+    },
+    PriExp_optionalProperty(base, _dot, key) {
+      const ctx = (this.args as EvalArgs).context || {};
+      return ExpressionCompiler.readProperty((base as EvalNode).eval(ctx), key.sourceString, true);
+    },
+    PriExp_index(base, _open, key, _close) {
+      const ctx = (this.args as EvalArgs).context || {};
+      return ExpressionCompiler.readProperty((base as EvalNode).eval(ctx), (key as EvalNode).eval(ctx), false);
+    },
+    PriExp_optionalIndex(base, _dot, _open, key, _close) {
+      const ctx = (this.args as EvalArgs).context || {};
+      const target = (base as EvalNode).eval(ctx);
+      if (target === null || target === undefined) { return null; }
+      return ExpressionCompiler.readProperty(target, (key as EvalNode).eval(ctx), true);
+    },
+    ArrayLiteral(_open, list, _close) {
+      const ctx = (this.args as EvalArgs).context || {};
+      const result: DeemValue[] = [];
+      for (const child of list.asIteration().children) {
+        const part = (child as EvalNode).eval(ctx) as unknown as LiteralPart;
+        if (!part.spread) { result.push(part.value); continue; }
+        if (!Array.isArray(part.value)) {
+          throw new Error(`Array spread expects an array, got: ${typeof part.value}`);
+        }
+        result.push(...part.value);
+      }
+      return result;
+    },
+    ArrayElement_spread(_dots, value) {
+      const ctx = (this.args as EvalArgs).context || {};
+      return { [literalPart]: true, spread: true, value: (value as EvalNode).eval(ctx) } as unknown as DeemValue;
+    },
+    ArrayElement_value(value) {
+      const ctx = (this.args as EvalArgs).context || {};
+      return { [literalPart]: true, spread: false, value: (value as EvalNode).eval(ctx) } as unknown as DeemValue;
+    },
+    ObjectLiteral(_open, list, _close) {
+      const ctx = (this.args as EvalArgs).context || {};
+      const result: Record<string, DeemValue> = {};
+      for (const child of list.asIteration().children) {
+        const part = (child as EvalNode).eval(ctx) as unknown as LiteralPart;
+        if (!part.spread) {
+          Object.defineProperty(result, part.key!, {
+            value: part.value, enumerable: true, configurable: true, writable: true,
+          });
+          continue;
+        }
+        if (!part.value || typeof part.value !== 'object' || Array.isArray(part.value)) {
+          throw new Error(`Object spread expects an object, got: ${Array.isArray(part.value) ? 'array' : typeof part.value}`);
+        }
+        for (const key of Object.keys(part.value)) {
+          Object.defineProperty(result, key, {
+            value: part.value[key], enumerable: true, configurable: true, writable: true,
+          });
+        }
+      }
+      return result;
+    },
+    ObjectEntry_spread(_dots, value) {
+      const ctx = (this.args as EvalArgs).context || {};
+      return { [literalPart]: true, spread: true, value: (value as EvalNode).eval(ctx) } as unknown as DeemValue;
+    },
+    ObjectEntry_property(key, _colon, value) {
+      const ctx = (this.args as EvalArgs).context || {};
+      return {
+        [literalPart]: true, spread: false, key: key.sourceString, value: (value as EvalNode).eval(ctx),
+      } as unknown as DeemValue;
+    },
     FunctionCall(ident, _open, argList, _close) {
       const ctx = (this.args as EvalArgs).context || {};
       const funcName = (ident as EvalNode).eval(ctx) as string;
@@ -236,7 +333,7 @@ export default class Deem {
           if (Object.keys(ctx).includes(key)) {
             return null;
           }
-          throw new Error(`Undefined variable: ${key} (available: ${Object.keys(ctx).join(', ')}); (magic: ${Object.keys(runtime.active.magicVars).join(', ')})`);
+          throw new MissingReferenceError(`Undefined variable: ${key} (available: ${Object.keys(ctx).join(', ')}); (magic: ${Object.keys(runtime.active.magicVars).join(', ')})`);
         }
         return value as DeemValue;
       }
@@ -314,51 +411,7 @@ export default class Deem {
       //   Deem.stdlib.rand(parseInt(sides.sourceString))
       // ) + 1;
     }
-  }).addAttribute<string>('pretty', {
-    Exp(exp) { return exp.pretty as string; },
-    LogExp_and(left, _, right) { return `${left.pretty} && ${right.pretty}`; },
-    LogExp_or(left, _, right) { return `${left.pretty} || ${right.pretty}`; },
-    LogExp_not(_not, exp) { return `!${exp.pretty}`; },
-    TernaryExp(cond, _q, trueExp, _c, falseExp) { return `${cond.pretty} ? ${trueExp.pretty} : ${falseExp.pretty}`; },
-    CompExp_lt(left, _, right) { return `${left.pretty} < ${right.pretty}`; },
-    CompExp_gt(left, _, right) { return `${left.pretty} > ${right.pretty}`; },
-    CompExp_lte(left, _, right) { return `${left.pretty} <= ${right.pretty}`; },
-    CompExp_gte(left, _, right) { return `${left.pretty} >= ${right.pretty}`; },
-    CompExp_eq(left, _, right) { return `${left.pretty} == ${right.pretty}`; },
-    CompExp_neq(left, _, right) { return `${left.pretty} != ${right.pretty}`; },
-    AddExp_plus(left, _, right) { return `${left.pretty} + ${right.pretty}`; },
-    AddExp_minus(left, _, right) { return `${left.pretty} - ${right.pretty}`; },
-    MulExp_times(left, _, right) { return `${left.pretty} * ${right.pretty}`; },
-    MulExp_divide(left, _, right) { return `${left.pretty} / ${right.pretty}`; },
-    ExpExp_power(left, _, right) { return `${left.pretty} ^ ${right.pretty}`; },
-    PriExp_paren(_open, exp, _close) { return `(${exp.pretty})`; },
-    PriExp_pos(_plus, exp) { return `+${exp.pretty}`; },
-    PriExp_neg(_minus, exp) { return `-${exp.pretty}`; },
-    FunctionCall(ident, _open, argList, _close) {
-      const funcName = ident.pretty as string;
-      const args = argList.children.map(arg => arg.pretty as string).flat();
-      return `${funcName}(${args.join(', ')})`;
-    },
-    ArgList(first, _comma, rest) {
-      return [first.pretty as string, ...rest.children.map(arg => arg.pretty as string)].join(', ');
-    },
-    bool(_val) { return this.sourceString; },
-    number(_num) { return this.sourceString; },
-    nihil(_val) { return 'nihil'; },
-    ident(_initial, _rest) {
-      const name = this.sourceString;
-
-      return name;
-    },
-    strlit_double_quote(_open, chars, _close) {
-      return `"${chars.sourceString}"`;
-    },
-    strlit_single_quote(_open, chars, _close) {
-      return `'${chars.sourceString}'`;
-    },
-    dice_multi(count, _d, sides) { return `${count.sourceString}d${sides.sourceString}`; },
-    dice_single(_d, sides) { return `d${sides.sourceString}`; }
-  });
+  }).addAttribute<string>('pretty', prettyActions);
   }
 
   parse(expression: string): Expression {
@@ -370,8 +423,18 @@ export default class Deem {
     }
   }
 
+  reads(input: string | Expression): string[] {
+    return ExpressionTools.reads(typeof input === 'string' ? this.parse(input) : input);
+  }
+
   private previewSafe(expr: Expression): boolean {
     if (expr.kind === 'opaque') { return false; }
+    if (expr.kind === 'spread') { return this.previewSafe(expr.value); }
+    if (expr.kind === 'array') { return expr.items.every(item => this.previewSafe(item)); }
+    if (expr.kind === 'object') { return expr.entries.every(entry => this.previewSafe(entry.value)); }
+    if (expr.kind === 'access') {
+      return this.previewSafe(expr.base) && (typeof expr.key === 'string' || this.previewSafe(expr.key));
+    }
     if (expr.kind === 'dice') {
       return !this.previewContextual && this.stdlib.roll === this.previewRoll;
     }
