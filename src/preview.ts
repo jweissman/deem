@@ -6,6 +6,10 @@ export type Expression =
   | { kind: 'reference'; name: string }
   | { kind: 'dice'; count: number; sides: number }
   | { kind: 'opaque'; source: string; reason: string }
+  | { kind: 'spread'; value: Expression }
+  | { kind: 'array'; items: Expression[] }
+  | { kind: 'object'; entries: Array<{ key?: string; value: Expression }> }
+  | { kind: 'access'; base: Expression; key: string | Expression; optional: boolean }
   | { kind: 'operation'; operator: string; args: Expression[] };
 export type PartialResult =
   | { status: 'value'; expression: Expression; value: DeemValue }
@@ -18,6 +22,44 @@ export type ExplainStyle = 'compact' | 'descriptive' | 'technical';
 type TreeNode = ohm.Node & { tree: Expression };
 
 export class ExpressionTools {
+  static reads(expression: Expression): string[] {
+    const reads = new Set<string>();
+    const path = (expr: Expression): string | undefined => {
+      if (expr.kind === 'reference') { return expr.name; }
+      if (expr.kind !== 'access') { return undefined; }
+      const base = path(expr.base);
+      if (!base) { return undefined; }
+      if (typeof expr.key === 'string') { return `${base}.${expr.key}`; }
+      if (expr.key.kind === 'value' && (typeof expr.key.value === 'string' || typeof expr.key.value === 'number')) {
+        return `${base}[${JSON.stringify(expr.key.value)}]`;
+      }
+      return `${base}[*]`;
+    };
+    const visit = (expr: Expression): void => {
+      if (expr.kind === 'reference') { reads.add(expr.name); return; }
+      if (expr.kind === 'opaque' || expr.kind === 'dice') { reads.add('*'); return; }
+      if (expr.kind === 'spread') { visit(expr.value); return; }
+      if (expr.kind === 'array') { expr.items.forEach(visit); return; }
+      if (expr.kind === 'object') { expr.entries.forEach(entry => visit(entry.value)); return; }
+      if (expr.kind === 'access') {
+        reads.add(path(expr) ?? '*');
+        const visitKeys = (access: Expression): void => {
+          if (access.kind !== 'access') { return; }
+          visitKeys(access.base);
+          if (typeof access.key !== 'string') { visit(access.key); }
+        };
+        visitKeys(expr);
+        return;
+      }
+      if (expr.kind === 'operation') {
+        if (expr.operator.startsWith('call:')) { reads.add('*'); }
+        expr.args.forEach(visit);
+      }
+    };
+    visit(expression);
+    return [...reads];
+  }
+
   static semantics(grammar: ohm.Grammar) {
     const binary = (left: TreeNode, op: ohm.Node, right: TreeNode): Expression =>
       ({ kind: 'operation', operator: op.sourceString, args: [left.tree, right.tree] });
@@ -26,13 +68,26 @@ export class ExpressionTools {
         if (children.length === 1) { return (children[0] as TreeNode).tree; }
         throw new Error(`Unsupported syntax: ${this.sourceString}`);
       },
-      TernaryExp(cond, _q, yes, _c, no) {
+      NullishExp_coalesce(left, op, right) { return binary(left as TreeNode, op, right as TreeNode); },
+      TernaryExp_ternary(cond, _q, yes, _c, no) {
         return { kind: 'operation', operator: '?:', args: [cond.tree, yes.tree, no.tree] as Expression[] };
       },
       PriExp_paren(_l, exp, _r) { return exp.tree as Expression; },
       PriExp_pos(_op, exp) { return { kind: 'operation', operator: '+u', args: [exp.tree as Expression] }; },
       PriExp_neg(_op, exp) { return { kind: 'operation', operator: '-u', args: [exp.tree as Expression] }; },
       LogExp_not(_op, exp) { return { kind: 'operation', operator: '!', args: [exp.tree as Expression] }; },
+      PriExp_property(base, _dot, key) {
+        return { kind: 'access', base: base.tree as Expression, key: key.sourceString, optional: false };
+      },
+      PriExp_optionalProperty(base, _dot, key) {
+        return { kind: 'access', base: base.tree as Expression, key: key.sourceString, optional: true };
+      },
+      PriExp_index(base, _l, key, _r) {
+        return { kind: 'access', base: base.tree as Expression, key: key.tree as Expression, optional: false };
+      },
+      PriExp_optionalIndex(base, _dot, _l, key, _r) {
+        return { kind: 'access', base: base.tree as Expression, key: key.tree as Expression, optional: true };
+      },
       FunctionCall(name, _l, list, _r) {
         const args: Expression[] = [];
         if (list.children.length) {
@@ -41,6 +96,25 @@ export class ExpressionTools {
           for (const arg of argList.children[2]!.children) { args.push((arg as TreeNode).tree); }
         }
         return { kind: 'operation', operator: `call:${name.sourceString}`, args };
+      },
+      ArrayLiteral(_l, list, _r) {
+        return { kind: 'array', items: list.asIteration().children.map(child => (child as TreeNode).tree) };
+      },
+      ArrayElement_spread(_dots, value) { return { kind: 'spread', value: value.tree as Expression }; },
+      ArrayElement_value(value) { return value.tree as Expression; },
+      ObjectLiteral(_l, list, _r) {
+        return {
+          kind: 'object',
+          entries: list.asIteration().children.map(child => (child as unknown as { tree: {
+            key?: string; value: Expression;
+          } }).tree),
+        };
+      },
+      ObjectEntry_spread(_dots, value) {
+        return { value: value.tree as Expression } as unknown as Expression;
+      },
+      ObjectEntry_property(key, _colon, value) {
+        return { key: key.sourceString, value: value.tree as Expression } as unknown as Expression;
       },
       ident(_initial, _rest) {
         return this.sourceString.startsWith('#')
@@ -61,9 +135,12 @@ export class ExpressionTools {
     };
     for (const rule of ['LogExp_and', 'LogExp_or', 'CompExp_lt', 'CompExp_gt', 'CompExp_eq',
       'CompExp_neq', 'CompExp_lte', 'CompExp_gte', 'AddExp_plus', 'AddExp_minus',
-      'MulExp_times', 'MulExp_divide', 'ExpExp_power']) {
+      'CompExp_in', 'MulExp_times', 'MulExp_divide', 'ExpExp_power']) {
       actions[rule] = binary as ohm.Action<Expression>;
     }
+    actions.CompExp_notIn = ((left: TreeNode, _not: ohm.Node, _in: ohm.Node, right: TreeNode) => ({
+      kind: 'operation', operator: 'not in', args: [left.tree, right.tree],
+    })) as ohm.Action<Expression>;
     return grammar.createSemantics().addAttribute('tree', actions);
   }
 
@@ -77,6 +154,20 @@ export class ExpressionTools {
     if (expr.kind === 'reference') { return `#${expr.name}`; }
     if (expr.kind === 'dice') { return `${expr.count}d${expr.sides}`; }
     if (expr.kind === 'opaque') { return expr.source; }
+    if (expr.kind === 'spread') { return `...${this.serialize(expr.value, bindings, reserved)}`; }
+    if (expr.kind === 'array') { return `[${expr.items.map(item => this.serialize(item, bindings, reserved)).join(', ')}]`; }
+    if (expr.kind === 'object') {
+      return `{${expr.entries.map(entry => entry.key === undefined
+        ? `...${this.serialize(entry.value, bindings, reserved)}`
+        : `${entry.key}: ${this.serialize(entry.value, bindings, reserved)}`).join(', ')}}`;
+    }
+    if (expr.kind === 'access') {
+      const base = this.serialize(expr.base, bindings, reserved);
+      const marker = expr.optional ? '?.' : '.';
+      return typeof expr.key === 'string'
+        ? `${base}${marker}${expr.key}`
+        : `${base}${expr.optional ? '?.' : ''}[${this.serialize(expr.key, bindings, reserved)}]`;
+    }
     const args = expr.args.map(arg => this.serialize(arg, bindings, reserved));
     if (expr.operator.startsWith('call:')) { return `${expr.operator.slice(5)}(${args.join(', ')})`; }
     if (expr.operator === '?:') { return `(${args[0]} ? ${args[1]} : ${args[2]})`; }
@@ -87,6 +178,47 @@ export class ExpressionTools {
   static specialize(expr: Expression, resolve: (name: string) => Expression,
     evaluate: (expr: Expression) => DeemValue): Expression {
     if (expr.kind === 'reference') { return resolve(expr.name); }
+    if (expr.kind === 'spread') {
+      return { ...expr, value: this.specialize(expr.value, resolve, evaluate) };
+    }
+    if (expr.kind === 'array') {
+      const result: Expression = { ...expr, items: this.specializeOrdered(expr.items, resolve, evaluate) };
+      return result.items.every(item => item.kind === 'value'
+        || (item.kind === 'spread' && item.value.kind === 'value'))
+        ? { kind: 'value', value: evaluate(result) }
+        : result;
+    }
+    if (expr.kind === 'object') {
+      const values = this.specializeOrdered(expr.entries.map(entry => entry.value), resolve, evaluate);
+      const result: Expression = {
+        ...expr,
+        entries: expr.entries.map((entry, index) => ({ ...entry, value: values[index]! })),
+      };
+      return result.entries.every(entry => entry.value.kind === 'value')
+        ? { kind: 'value', value: evaluate(result) }
+        : result;
+    }
+    if (expr.kind === 'access') {
+      const base = this.specialize(expr.base, resolve, evaluate);
+      if (expr.optional && base.kind === 'value' && (base.value === null || base.value === undefined)) {
+        return { kind: 'value', value: null };
+      }
+      let key = expr.key;
+      if (typeof key !== 'string') {
+        try { key = this.specialize(key, resolve, evaluate); }
+        catch (error) {
+          if (base.kind === 'value') { throw error; }
+        }
+      }
+      const result: Expression = {
+        ...expr,
+        base,
+        key,
+      };
+      return base.kind === 'value' && (typeof key === 'string' || key.kind === 'value')
+        ? { kind: 'value', value: evaluate(result) }
+        : result;
+    }
     if (expr.kind !== 'operation') { return expr; }
     if (!expr.args.length) {
       const value = evaluate(expr);
@@ -97,7 +229,8 @@ export class ExpressionTools {
       if (expr.operator === '?:') {
         return this.specialize(expr.args[first.value ? 1 : 2]!, resolve, evaluate);
       }
-      if ((expr.operator === '&&' && !first.value) || (expr.operator === '||' && first.value)) { return first; }
+      if ((expr.operator === '&&' && !first.value) || (expr.operator === '||' && first.value)
+        || (expr.operator === '??' && first.value !== null && first.value !== undefined)) { return first; }
     }
     const args = [first];
     let deferred = first.kind !== 'value';
@@ -119,6 +252,23 @@ export class ExpressionTools {
       if (value !== undefined) { return { kind: 'value', value }; }
     }
     return result;
+  }
+
+  private static specializeOrdered(expressions: Expression[], resolve: (name: string) => Expression,
+    evaluate: (expr: Expression) => DeemValue): Expression[] {
+    const results: Expression[] = [];
+    let deferred = false;
+    for (const expression of expressions) {
+      try {
+        const result = this.specialize(expression, resolve, evaluate);
+        results.push(result);
+        deferred ||= result.kind !== 'value' && !(result.kind === 'spread' && result.value.kind === 'value');
+      } catch (error) {
+        if (!deferred) { throw error; }
+        results.push(expression);
+      }
+    }
+    return results;
   }
 
   static bounds(expr: Expression): Bounds | undefined {
@@ -153,6 +303,18 @@ export class ExpressionTools {
       if (expr.kind === 'value') { return typeof expr.value === 'string' ? expr.value : JSON.stringify(expr.value); }
       if (expr.kind === 'reference') { unresolved.push(`#${expr.name}`); return expr.name; }
       if (expr.kind === 'opaque') { unresolved.push(expr.reason); return expr.source; }
+      if (expr.kind === 'spread') { return `...${render(expr.value)}`; }
+      if (expr.kind === 'array') { return `[${expr.items.map(render).join(', ')}]`; }
+      if (expr.kind === 'object') {
+        return `{${expr.entries.map(entry => entry.key === undefined
+          ? `...${render(entry.value)}` : `${entry.key}: ${render(entry.value)}`).join(', ')}}`;
+      }
+      if (expr.kind === 'access') {
+        const base = render(expr.base);
+        return typeof expr.key === 'string'
+          ? `${base}${expr.optional ? '?.' : '.'}${expr.key}`
+          : `${base}${expr.optional ? '?.' : ''}[${render(expr.key)}]`;
+      }
       if (expr.kind === 'dice') {
         dice += expr.count;
         return style === 'descriptive' ? `roll ${expr.count} ${expr.sides}-sided dice` : `${expr.count}d${expr.sides}`;

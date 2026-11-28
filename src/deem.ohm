@@ -1,18 +1,24 @@
 Deem {
-  Exp = LogExp
+  Exp = TernaryExp
+
+  TernaryExp
+    = NullishExp "?" Exp ":" Exp -- ternary
+    | NullishExp                   -- base
+
+  NullishExp
+    = NullishExp "??" LogExp  -- coalesce
+    | LogExp
 
   LogExp
     = LogExp "&&" CompExp  -- and
     | LogExp "||" CompExp  -- or
     | "!" LogExp           -- not
-    | TernaryExp           -- ternary
     | CompExp
 
-  TernaryExp
-    = CompExp "?" Exp ":" Exp
-
   CompExp
-    = CompExp "<" AddExp   -- lt
+    = CompExp "not" "in" AddExp -- notIn
+    | CompExp "in" AddExp  -- in
+    | CompExp "<" AddExp   -- lt
     | CompExp ">" AddExp   -- gt
     | CompExp "==" AddExp  -- eq
     | CompExp "!=" AddExp  -- neq
@@ -35,10 +41,16 @@ Deem {
     | PriExp
 
   PriExp
-    = "(" Exp ")"  -- paren
+    = PriExp "?." "[" Exp "]" -- optionalIndex
+    | PriExp "[" Exp "]"      -- index
+    | PriExp "?." property     -- optionalProperty
+    | PriExp "." property      -- property
+    | "(" Exp ")"  -- paren
     | "+" PriExp   -- pos
     | "-" PriExp   -- neg
     | FunctionCall
+    | ArrayLiteral
+    | ObjectLiteral
     | strlit
     | nihil
     | bool
@@ -51,6 +63,18 @@ Deem {
   
   ArgList
     = Exp ("," Exp)*
+
+  ArrayLiteral = "[" ListOf<ArrayElement, ","> "]"
+  ArrayElement
+    = "..." Exp -- spread
+    | Exp       -- value
+
+  ObjectLiteral = "{" ListOf<ObjectEntry, ","> "}"
+  ObjectEntry
+    = "..." Exp        -- spread
+    | property ":" Exp -- property
+
+  property = (letter | underscore) (letter | digit | underscore)*
 
   strlit
     = "\"" (double_quoted_char)* "\"" -- double_quote

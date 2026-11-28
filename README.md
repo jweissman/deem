@@ -238,6 +238,40 @@ construct complex assembly mechanisms. Here's some example output for this templ
 All expressions starting with `=` will get evaluated by Deem. 
 Assembled values flow hierarchically down and are available in sub-generations (ie if you call`gen(entity)` or `genList(entity, count)` as part of an expression.)
 
+Expressions can read nested template attributes directly. A missing property is
+`nihil`; strict traversal through `nihil` throws, while `?.` stops and returns
+`nihil`. `??` evaluates its right side only when the left side is `nihil` or
+`undefined`:
+
+```deem
+#character.stats.strength
+#party[0].name
+#room?.exits?.north ?? unknown
+#nickname ?? #name
+```
+
+On the left side of `??`, an absent root attribute is treated as `nihil`; the
+same absent reference still throws everywhere else. Membership is available
+without a contextual helper: `#terrain in [forest, marsh]` and
+`#terrain not in [desert, ocean]`.
+
+Array and object literals build structured attribute values and evaluate their
+contents from left to right:
+
+```deem
+{...#defaults, name: #name, scores: [0, ...#scores]}
+```
+
+Array spread accepts only arrays and object spread accepts only objects. Spread
+and following entries evaluate from left to right; later object fields replace
+earlier fields.
+
+`deem.reads(expression)` reports context paths read by an expression, such as
+`character.stats.strength`. Computed indices are conservative: the expression
+`#tables[#tableName].value` reports `tables[*].value` and `tableName`. `*` means
+the dependency is not statically knowable, as with contextual function calls,
+dice resolved through a contextual `roll`, or interpolated strings.
+
 The engine supports the following features:
 
 - Arithmetic (eg `1+2`, `2*3^4`, `5/10`)
@@ -342,7 +376,7 @@ specialized execution using identical seeds.
 `partialEvaluate(string | Expression, context)` returns a discriminated result:
 `{ status: 'value', value, expression }`, `{ status: 'residual', expression }`, or
 `{ status: 'error', error, expression? }`. The exported `Expression` union has
-value, reference, dice, operation, and opaque nodes. Missing references remain
+value, reference, dice, array, object, access, operation, and opaque nodes. Missing references remain
 reference nodes; dice remain dice nodes. Deferred calls retain their function
 names and argument trees. Opaque nodes include the reason for deferral.
 
