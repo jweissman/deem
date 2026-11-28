@@ -3,6 +3,7 @@ import * as ohm from 'ohm-js';
 // @ts-expect-error Bun text imports are resolved at runtime.
 import source from './deem.ohm' with { type: "text" };
 import StandardLibrary, { type DeemFunc, type DeemValue } from './stdlib';
+import { ExpressionCompiler, type Evaluator } from './compiler';
 
 type EvalContext = {
   [key: string]: DeemValue
@@ -10,6 +11,7 @@ type EvalContext = {
 type EvalArgs = { context?: EvalContext };
 type EvalSemantics = { eval: (context: EvalContext) => DeemValue };
 type EvalNode = ohm.Node & EvalSemantics;
+type CompiledExpression = { tree: Expression; evaluate: Evaluator };
 
 type DeemOptions = {
   seed?: string | number;
@@ -18,6 +20,8 @@ type DeemOptions = {
   contextualStdlib?: (context: EvalContext) => Record<string, DeemFunc>;
   // Supplied functions that are deterministic and side-effect free, so previews may evaluate them.
   pure?: string[];
+  /** Use the legacy Ohm semantics evaluator. Intended for differential testing. */
+  interpreter?: boolean;
 };
 
 export default class Deem {
@@ -30,17 +34,14 @@ export default class Deem {
   private static sharedSemantics?: ReturnType<typeof Deem.createSemantics>;
   private static active?: Deem;
   private get semantics() { return Deem.sharedSemantics ??= Deem.createSemantics(); }
-  // Parsed expressions by source text; templates evaluate the same expressions many times.
-  private static parsed = new Map<string, ohm.MatchResult>();
+  // Successful entries retain only the AST and closure tree, not Ohm's MatchResult memo tables.
+  private static compiled = new Map<string, CompiledExpression>();
+  private static interpreted = new Map<string, ohm.MatchResult>();
+  static clearCache(): void { Deem.compiled.clear(); Deem.interpreted.clear(); }
   static parse(expression: string): ohm.MatchResult {
-    let match = Deem.parsed.get(expression);
-    if (!match) {
-      match = Deem.grammar.match(expression);
-      if (Deem.parsed.size >= 10000) { Deem.parsed.clear(); }
-      Deem.parsed.set(expression, match);
-    }
-    return match;
+    return Deem.grammar.match(expression);
   }
+  private interpreter: boolean;
   private previewContextual: boolean;
 
   magicVars: Record<string, DeemValue>;
@@ -48,6 +49,7 @@ export default class Deem {
   private contextualStdlib: (context: EvalContext) => Record<string, DeemFunc>;
 
   constructor(options: DeemOptions = {}) {
+    this.interpreter = options.interpreter ?? false;
     this.previewContextual = options.contextualStdlib !== undefined;
     this.pure = new Set((options.pure ?? []).filter(name => options.stdlib?.[name]));
     this.magicVars = options.magicVars ?? {};
@@ -60,6 +62,20 @@ export default class Deem {
     this.contextualStdlib = options.contextualStdlib ?? (() => ({}));
   }
 
+  private static compile(expression: string): CompiledExpression {
+    const cached = Deem.compiled.get(expression);
+    if (cached) { return cached; }
+    const match = Deem.parse(expression);
+    if (match.failed()) {
+      throw new Error('Failed to parse expression: ' + expression + '\n' + match.message);
+    }
+    const tree = (Deem.defaultInstance.previewSemantics(match) as { tree: Expression }).tree;
+    const compiled = { tree, evaluate: ExpressionCompiler.compile(tree) };
+    if (Deem.compiled.size >= 10000) { Deem.compiled.clear(); }
+    Deem.compiled.set(expression, compiled);
+    return compiled;
+  }
+
   private resolveStdlib(context: EvalContext): { [key: string]: DeemFunc } {
     return {
       ...this.stdlib,
@@ -67,7 +83,7 @@ export default class Deem {
     };
   }
 
-  private requireFunction(name: string, context: EvalContext): DeemFunc {
+  requireFunction(name: string, context: EvalContext): DeemFunc {
     const func = this.resolveStdlib(context)[name];
     if (!func) {
       throw new Error(`Unknown function: ${name}`);
@@ -346,9 +362,12 @@ export default class Deem {
   }
 
   parse(expression: string): Expression {
-    const match = Deem.parse(expression.startsWith('=') ? expression.slice(1) : expression);
-    if (match.failed()) { throw new Error(match.message); }
-    return (this.previewSemantics(match) as { tree: Expression }).tree;
+    const source = expression.startsWith('=') ? expression.slice(1) : expression;
+    try { return Deem.compile(source).tree; }
+    catch (error) {
+      const message = (error as Error).message;
+      throw new Error(message.startsWith('Failed to parse expression: ') ? message.split('\n').slice(1).join('\n') : message);
+    }
   }
 
   private previewSafe(expr: Expression): boolean {
@@ -442,7 +461,22 @@ export default class Deem {
       expression = expression.slice(1);
     }
 
-    const match = Deem.parse(expression);
+    if (!this.interpreter) {
+      try {
+        return Deem.compile(expression).evaluate(this, context);
+      } catch (e) {
+        if ((e as Error).message.startsWith('Failed to parse expression: ')) { throw e; }
+        console.warn("Error evaluating expression:", expression);
+        throw new Error(`Error evaluating expression: ${expression}\n${(e as Error).message}`);
+      }
+    }
+
+    let match = Deem.interpreted.get(expression);
+    if (!match) {
+      match = Deem.parse(expression);
+      if (Deem.interpreted.size >= 10000) { Deem.interpreted.clear(); }
+      Deem.interpreted.set(expression, match);
+    }
     if (match.succeeded()) {
       const sem = this.semantics(match) as {
         eval: (context: Record<string, DeemValue>) => DeemValue

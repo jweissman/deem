@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "coverage": "bun test --coverage",
+    "benchmark:compiler": "bun run benchmark/compiler.ts",
     "check": "bun run lint && bun run typecheck && bun run test && bun run coverage"
   },
   "devDependencies": {

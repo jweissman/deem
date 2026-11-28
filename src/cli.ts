@@ -1,3 +1,4 @@
+/* eslint-disable max-lines */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -6,6 +7,7 @@ import { Table } from './Table';
 import { Template, type TemplateProps } from './Template';
 import { type DeemValue } from './stdlib';
 import { createExecutionTrace, traceEvent, type TraceEvent } from './trace';
+import { buildCatalog, type ProjectCatalog } from './catalog';
 
 type JsonObject = Record<string, unknown>;
 
@@ -32,6 +34,7 @@ export type RunCliOptions = {
   configPath?: string;
   tablesPath?: string;
   templatesPath?: string;
+  inputs?: Record<string, DeemValue>;
 };
 
 export type ResolvedRunOptions = {
@@ -51,6 +54,21 @@ export type ValidateResult = {
   ok: boolean;
   errors: string[];
   resolved?: ResolvedRunOptions;
+};
+
+export type SampleDistribution = {
+  path: string;
+  total: number;
+  distinct: number;
+  values: Array<{ value: unknown; count: number; probability: number }>;
+};
+
+export type TemplateAudit = {
+  template: string;
+  seed: string;
+  ok: boolean;
+  output?: GeneratedValue | GeneratedValue[];
+  error?: string;
 };
 
 type InitProjectOptions = {
@@ -482,6 +500,17 @@ export const listTemplates = (options: RunCliOptions = {}): string[] => {
     .sort();
 };
 
+export const catalogProject = (options: RunCliOptions = {}): ProjectCatalog => {
+  const result = resolveRunOptions(options, false);
+  if (!result.ok || !result.resolved) { throw new Error(result.errors.join('\n')); }
+  const tableResult = loadAndValidateTableData(result.resolved.tablesPath);
+  const templateResult = loadAndValidateTemplateData(result.resolved.templatesPath);
+  const errors = [...tableResult.errors, ...templateResult.errors];
+  if (errors.length || !tableResult.tables || !templateResult.templates) { throw new Error(errors.join('\n')); }
+  const configuredRoot = options.type ?? readRunConfigFile(result.resolved.configPath).config.type;
+  return buildCatalog(tableResult.tables, templateResult.templates, configuredRoot ? [configuredRoot] : []);
+};
+
 export const validateProject = (options: RunCliOptions = {}): ValidateResult => {
   const resolvedResult = resolveRunOptions(options);
   if (!resolvedResult.ok || !resolvedResult.resolved) {
@@ -506,6 +535,37 @@ export const validateProject = (options: RunCliOptions = {}): ValidateResult => 
       ],
       resolved: resolvedResult.resolved,
     };
+  }
+
+  if (existsSync(resolvedResult.resolved.tablesPath) && existsSync(resolvedResult.resolved.templatesPath)) {
+    try {
+      const catalog = catalogProject({ ...options, type: typeName });
+      const reachable = new Set([typeName]);
+      const templatesByName = new Map(catalog.templates.map(template => [template.name, template]));
+      const pending = [typeName];
+      while (pending.length > 0) {
+        const current = pending.pop();
+        if (!current) { continue; }
+        for (const dependency of templatesByName.get(current)?.dependencies ?? []) {
+          if (dependency.kind === 'template' && !reachable.has(dependency.target)) {
+            reachable.add(dependency.target);
+            pending.push(dependency.target);
+          }
+        }
+      }
+      const referenceErrors = catalog.issues
+        .filter(issue => issue.severity === 'error' && issue.source && reachable.has(issue.source))
+        .map(issue => issue.message);
+      if (referenceErrors.length) {
+        return { ok: false, errors: referenceErrors, resolved: resolvedResult.resolved };
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        errors: [error instanceof Error ? error.message : String(error)],
+        resolved: resolvedResult.resolved,
+      };
+    }
   }
 
   return {
@@ -542,6 +602,7 @@ export const runGeneration = (options: RunCliOptions): {
   });
 
   const output = Generator.gen(resolved.type, {
+    ...options.inputs,
     seed: resolved.seed,
     count: resolved.count,
     __setting: loaded.setting,
@@ -555,4 +616,59 @@ export const runGeneration = (options: RunCliOptions): {
   });
 
   return { output, trace: trace.events, resolved };
+};
+
+export const auditProject = (options: RunCliOptions = {}): {
+  catalog: ProjectCatalog;
+  templates: TemplateAudit[];
+} => {
+  const catalog = catalogProject(options);
+  const baseSeed = options.seed ?? 'deem-audit';
+  const templates = catalog.templates.map((template): TemplateAudit => {
+    const seed = `${baseSeed}:${template.name}`;
+    try {
+      const generated = runGeneration({ ...options, type: template.name, seed, count: 1, trace: false });
+      return { template: template.name, seed, ok: true, output: generated.output };
+    } catch (error) {
+      return { template: template.name, seed, ok: false,
+        error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+  return { catalog, templates };
+};
+
+const collectLeaves = (
+  value: unknown,
+  path: string,
+  into: Map<string, Map<string, { value: unknown; count: number }>>,
+): void => {
+  if (Array.isArray(value)) { value.forEach((item, index) => collectLeaves(item, `${path}[${index}]`, into)); return; }
+  if (value && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      collectLeaves(child, path ? `${path}.${key}` : key, into);
+    }
+    return;
+  }
+  const values = into.get(path) ?? new Map<string, { value: unknown; count: number }>();
+  const encoded = JSON.stringify(value);
+  const current = values.get(encoded) ?? { value, count: 0 };
+  current.count += 1; values.set(encoded, current); into.set(path, values);
+};
+
+export const sampleProject = (options: RunCliOptions & { samples?: number }): {
+  seed: string; samples: number; outputs: GeneratedValue[]; distributions: SampleDistribution[];
+} => {
+  const samples = options.samples ?? options.count ?? 100;
+  if (!Number.isInteger(samples) || samples <= 0) {
+    throw new Error('Samples must be a positive integer.');
+  }
+  const result = runGeneration({ ...options, count: samples, trace: false });
+  const outputs = (Array.isArray(result.output) ? result.output : [result.output]) as GeneratedValue[];
+  const leaves = new Map<string, Map<string, { value: unknown; count: number }>>();
+  outputs.forEach(output => collectLeaves(output, '', leaves));
+  const distributions = [...leaves].map(([path, values]) => ({ path, total: outputs.length, distinct: values.size,
+    values: [...values.values()].sort((a, b) => b.count - a.count)
+      .map(item => ({ ...item, probability: item.count / outputs.length })),
+  })).sort((a, b) => a.path.localeCompare(b.path));
+  return { seed: result.resolved.seed, samples, outputs, distributions };
 };
