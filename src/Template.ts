@@ -69,9 +69,11 @@ export class Template {
             evaluateCondition: (expression, candidateContext) => runtime.evaluate(expression, candidateContext),
           })) as DeemFunc,
 
-        lookupUnique: ((tableName: GenerationTemplateType, groupName: string) =>
-          Generator.lookupInTable(tableName, groupName, true, { setting, trace })
-        ) as DeemFunc,
+        lookupUnique: ((tableName: GenerationTemplateType, groupName: string) => {
+          const rand = runtime.stdlib.rand as ((max?: number) => number) | undefined;
+          const randomFunc = (maxValue: number) => rand ? rand(maxValue) as number : Math.floor(Math.random() * maxValue);
+          return Generator.lookupInTable(tableName, groupName, true, { setting, trace, randomFunc });
+        }) as DeemFunc,
 
         ...Constraints.functions(activeContext, setting, () => {
           const rand = runtime.stdlib.rand as ((max?: number) => number) | undefined;

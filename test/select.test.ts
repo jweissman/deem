@@ -56,3 +56,18 @@ it('selects only candidates that own every requested dimension', () => {
   expect(runtime.evaluate('gatherEntries(owners, default)', {})).toEqual(['lineage', 'maturity', 'classId']);
   expect(runtime.evaluate('except(gatherEntries(owners, default), gatherEntries(owners, dragon))', {})).toEqual(['classId']);
 });
+
+it('lookupUnique draws from the seeded stream, so the same seed gives the same names', () => {
+  const draw = (seed: string) => {
+    const setting = {
+      names: new Table('names', 'kind').group('default', ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']),
+      person: new Template('person', { __no_id: true, name: '=lookupUnique(names, default)' }),
+    };
+    const runtime = Template.bootstrapDeem({ seed }, setting);
+    const options = { __setting: setting, __deemRuntime: runtime };
+    return [1, 2, 3, 4].map(() => (Generator.gen('person', options) as { name: string }).name);
+  };
+  const first = draw('unique-names');
+  expect(draw('unique-names')).toEqual(first);
+  expect(new Set(first).size).toBe(4);
+});
